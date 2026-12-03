@@ -405,9 +405,10 @@ class MainActivity : AppCompatActivity() {
             refreshAllUi()
         }
         val btnPrev = makeCircleCtrl("⏮", 52, "#1A2233") { service?.playPrev() }
-        btnPlayPause = makeCircleCtrl("▶", 66, "#0284C7").apply {
+        btnPlayPause = makeCircleCtrl("▶", 66, "#0284C7") {
+            service?.togglePlayPause()
+        }.apply {
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 24f)
-            setOnClickListener { service?.togglePlayPause() }
         }
         val btnNext = makeCircleCtrl("⏭", 52, "#1A2233") { service?.playNext() }
         btnRepeat = makeCircleCtrl("🔁", 44, "#151B28") {
@@ -653,7 +654,7 @@ class MainActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(dp(92), LinearLayout.LayoutParams.WRAP_CONTENT)
             }
             val sk = SeekBar(this).apply {
-                max = 240 // 0..240 => -12.0..+12.0 dB
+                max = 240
                 progress = 120
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 setOnSeekBarChangeListener(simpleSeek { p ->
