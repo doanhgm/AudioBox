@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Vòng sáng mảnh ngoài rìa đồng bộ bộ Box -->
+    <path
+        android:pathData="M 54,18 A 36,36 0 1,0 54,90 A 36,36 0 1,0 54,18 Z"
+        android:strokeColor="#3838BDF8"
+        android:strokeWidth="1.5" />
+
+    <!-- Vòm tai nghe -->
+    <path
+        android:pathData="M 31,56 A 23,23 0 0,1 77,56"
+        android:strokeColor="#E2E8F0"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round" />
+
+    <!-- Đệm tai trái / phải -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M 27,54 Q 27,50.5 30.5,50.5 L 33,50.5 Q 35,50.5 35,53 L 35,66 Q 35,68.5 33,68.5 L 30.5,68.5 Q 27,68.5 27,65 Z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M 73,53 Q 73,50.5 75,50.5 L 77.5,50.5 Q 81,50.5 81,54 L 81,65 Q 81,68.5 77.5,68.5 L 75,68.5 Q 73,68.5 73,66 Z" />
+
+    <!-- Đĩa nhạc trung tâm -->
+    <path
+        android:fillColor="#171E2E"
+        android:strokeColor="#F59E0B"
+        android:strokeWidth="2.0"
+        android:pathData="M 54,43 A 15,15 0 1,0 54,73 A 15,15 0 1,0 54,43 Z" />
+
+    <!-- Thanh sóng âm bên trong đĩa -->
+    <path
+        android:pathData="M 54,51 L 54,65"
+        android:strokeColor="#FBBF24"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M 48.5,54 L 48.5,62 M 59.5,54 L 59.5,62"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M 43.5,56.5 L 43.5,59.5 M 64.5,56.5 L 64.5,59.5"
+        android:strokeColor="#F59E0B"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round" />
+</vector>
