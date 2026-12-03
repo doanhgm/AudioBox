@@ -4,8 +4,12 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
+import android.media.audiofx.Equalizer
+import android.media.audiofx.LoudnessEnhancer
 import android.media.audiofx.Virtualizer
+import kotlin.math.ln
 
 class AudioBoxDsp(private val context: Context) {
 
@@ -20,9 +24,21 @@ class AudioBoxDsp(private val context: Context) {
     }
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+    // Tầng 1: DynamicsProcessing (ROM hỗ trợ)
     private var dynamics: DynamicsProcessing? = null
+
+    // Tầng 2: Fallback tương thích mọi ROM LineageOS
+    private var equalizer: Equalizer? = null
+    private var loudness: LoudnessEnhancer? = null
+    private var bassBoost: BassBoost? = null
+
+    // Dùng chung cho cả 2 tầng
     private var virtualizer: Virtualizer? = null
+
     private var attachedSessionId: Int = -1
+    private var effectsReady: Boolean = false
+    private var usingFallback: Boolean = false
     private var lastBoomBoxYieldSent: Boolean = false
 
     @Volatile
@@ -46,6 +62,9 @@ class AudioBoxDsp(private val context: Context) {
         floatArrayOf(1.0f, 1.5f, 1.0f, 1.5f, 2.5f, 4.0f, 4.5f, 3.5f, 2.5f, 2.0f),     // Vocal Sáng
         floatArrayOf(0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f, 0.5f, 0.5f)      // Tự nhiên
     )
+
+    private val speakerBassStrength = shortArrayOf(220, 420, 80, 100)
+    private val headphoneBassStrength = shortArrayOf(450, 750, 180, 150)
 
     fun detectHeadphone(): Boolean {
         val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
@@ -78,10 +97,12 @@ class AudioBoxDsp(private val context: Context) {
     @Synchronized
     fun attach(sessionId: Int) {
         if (sessionId <= 0) return
-        if (attachedSessionId == sessionId && dynamics != null) return
+        if (attachedSessionId == sessionId && effectsReady) return
         releaseEffectsOnly()
         attachedSessionId = sessionId
-        runCatching {
+
+        // Thử Tầng 1: DynamicsProcessing
+        val dpOk = runCatching {
             val config = DynamicsProcessing.Config.Builder(
                 DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
                 2,
@@ -91,7 +112,28 @@ class AudioBoxDsp(private val context: Context) {
                 true
             ).build()
             dynamics = DynamicsProcessing(0, sessionId, config)
-            virtualizer = runCatching { Virtualizer(0, sessionId) }.getOrNull()
+            true
+        }.getOrDefault(false)
+
+        virtualizer = runCatching { Virtualizer(0, sessionId) }.getOrNull()
+
+        if (dpOk && dynamics != null) {
+            usingFallback = false
+            effectsReady = true
+            return
+        }
+
+        // Chuyển Tầng 2: Equalizer + LoudnessEnhancer + BassBoost
+        equalizer = runCatching { Equalizer(0, sessionId) }.getOrNull()
+        loudness = runCatching { LoudnessEnhancer(sessionId) }.getOrNull()
+        bassBoost = runCatching { BassBoost(0, sessionId) }.getOrNull()
+
+        if (equalizer != null || loudness != null || bassBoost != null || virtualizer != null) {
+            usingFallback = true
+            effectsReady = true
+        } else {
+            effectsReady = false
+            usingFallback = false
         }
     }
 
@@ -100,14 +142,21 @@ class AudioBoxDsp(private val context: Context) {
         isHeadphoneActive = resolveHeadphone()
         val enabled = AudioPrefs.isDspEnabled(context)
 
-        // Tự báo cho BoomBox tạm nghỉ khi AudioBox đang phát bằng DSP riêng
-        notifyBoomBox(enabled && isPlaying)
+        // Báo cho BoomBox tạm nghỉ khi AudioBox đang chạy DSP riêng
+        notifyBoomBox(enabled && isPlaying && effectsReady)
 
-        val dp = dynamics
-        if (!enabled || dp == null) {
-            runCatching { dynamics?.enabled = false }
-            runCatching { virtualizer?.enabled = false }
-            statusText = if (!enabled) "DSP nội bộ đang tắt" else "Sẵn sàng gắn DSP khi phát nhạc"
+        if (!enabled) {
+            setAllEnabled(false)
+            statusText = "DSP nội bộ đang tắt"
+            return
+        }
+
+        if (!effectsReady) {
+            statusText = if (attachedSessionId > 0) {
+                "ROM không hỗ trợ gắn DSP cho phiên phát này"
+            } else {
+                "Sẵn sàng gắn DSP khi phát nhạc"
+            }
             return
         }
 
@@ -121,7 +170,22 @@ class AudioBoxDsp(private val context: Context) {
             if (isHeadphoneActive) headphonePresets[preset] else speakerPresets[preset]
         }
 
-        runCatching {
+        val ok = if (!usingFallback && dynamics != null) {
+            applyDynamics(dynamics!!, preGainDb, gains)
+        } else {
+            applyLegacyEffects(preset, preGainDb, gains)
+        }
+
+        if (ok) {
+            applyVirtualizer(widening)
+            val outName = if (isHeadphoneActive) "Tai nghe" else "Loa ngoài"
+            val tag = if (usingFallback) "EQ+Boost" else "DSP Pro"
+            statusText = "DSP BẬT ($tag) • $outName • ${AudioPrefs.PRESET_NAMES[preset]}"
+        }
+    }
+
+    private fun applyDynamics(dp: DynamicsProcessing, preGainDb: Float, gains: FloatArray): Boolean {
+        return runCatching {
             dp.setInputGainAllChannelsTo(preGainDb)
 
             val preEq = DynamicsProcessing.Eq(true, true, EQ_FREQS.size)
@@ -147,22 +211,102 @@ class AudioBoxDsp(private val context: Context) {
             )
             dp.setLimiterAllChannelsTo(limiter)
             dp.enabled = true
+            true
+        }.getOrElse { e ->
+            statusText = "Lỗi áp dụng DSP: ${e.message ?: e.javaClass.simpleName}"
+            false
+        }
+    }
 
-            virtualizer?.let { virt ->
-                runCatching {
-                    val eff = if (isHeadphoneActive) widening else (widening * 0.45f).toInt()
-                    if (eff > 0 && virt.strengthSupported) {
-                        virt.setStrength((eff * 10).coerceIn(0, 1000).toShort())
-                        virt.enabled = true
-                    } else {
-                        virt.enabled = false
-                    }
+    private fun applyLegacyEffects(preset: Int, preGainDb: Float, gains: FloatArray): Boolean {
+        var anyApplied = false
+
+        equalizer?.let { eq ->
+            runCatching {
+                val range = eq.bandLevelRange
+                val minMb = range[0].toInt()
+                val maxMb = range[1].toInt()
+                val numBands = eq.numberOfBands.toInt()
+                for (b in 0 until numBands) {
+                    val bandIdx = b.toShort()
+                    val centerHz = eq.getCenterFreq(bandIdx) / 1000f
+                    val targetDb = interpolateGainDb(centerHz, gains)
+                    val targetMb = (targetDb * 100f).toInt().coerceIn(minMb, maxMb)
+                    eq.setBandLevel(bandIdx, targetMb.toShort())
+                }
+                eq.enabled = true
+                anyApplied = true
+            }
+        }
+
+        loudness?.let { ld ->
+            runCatching {
+                val gainMb = (preGainDb * 100f).toInt().coerceIn(0, 1000)
+                ld.setTargetGain(gainMb)
+                ld.enabled = gainMb > 0
+                anyApplied = true
+            }
+        }
+
+        bassBoost?.let { bb ->
+            runCatching {
+                val strength: Short = if (preset in 0..3) {
+                    if (isHeadphoneActive) headphoneBassStrength[preset] else speakerBassStrength[preset]
+                } else {
+                    val avgLow = (gains[0] + gains[1]) / 2f
+                    val scale = if (isHeadphoneActive) 65f else 35f
+                    (avgLow * scale).toInt().coerceIn(0, 750).toShort()
+                }
+                if (bb.strengthSupported && strength > 0) {
+                    bb.setStrength(strength)
+                    bb.enabled = true
+                } else {
+                    bb.enabled = false
+                }
+                anyApplied = true
+            }
+        }
+
+        if (!anyApplied) {
+            statusText = "Không thể kích hoạt bộ EQ/Boost"
+        }
+        return anyApplied
+    }
+
+    private fun applyVirtualizer(widening: Int) {
+        virtualizer?.let { virt ->
+            runCatching {
+                val eff = if (isHeadphoneActive) widening else (widening * 0.45f).toInt()
+                if (eff > 0 && virt.strengthSupported) {
+                    virt.setStrength((eff * 10).coerceIn(0, 1000).toShort())
+                    virt.enabled = true
+                } else {
+                    virt.enabled = false
                 }
             }
-
-            val outName = if (isHeadphoneActive) "Tai nghe" else "Loa ngoài"
-            statusText = "DSP BẬT • $outName • ${AudioPrefs.PRESET_NAMES[preset]}"
         }
+    }
+
+    private fun interpolateGainDb(freqHz: Float, gains: FloatArray): Float {
+        if (freqHz <= EQ_FREQS.first()) return gains.first()
+        if (freqHz >= EQ_FREQS.last()) return gains.last()
+        for (i in 0 until EQ_FREQS.size - 1) {
+            val f0 = EQ_FREQS[i]
+            val f1 = EQ_FREQS[i + 1]
+            if (freqHz in f0..f1) {
+                val t = (ln(freqHz) - ln(f0)) / (ln(f1) - ln(f0))
+                return gains[i] + (gains[i + 1] - gains[i]) * t
+            }
+        }
+        return 0f
+    }
+
+    private fun setAllEnabled(enabled: Boolean) {
+        runCatching { dynamics?.enabled = enabled }
+        runCatching { equalizer?.enabled = enabled }
+        runCatching { loudness?.enabled = enabled }
+        runCatching { bassBoost?.enabled = enabled }
+        runCatching { virtualizer?.enabled = enabled }
     }
 
     private fun notifyBoomBox(active: Boolean) {
@@ -178,15 +322,17 @@ class AudioBoxDsp(private val context: Context) {
     }
 
     private fun releaseEffectsOnly() {
-        runCatching {
-            dynamics?.enabled = false
-            dynamics?.release()
-        }
+        effectsReady = false
+        usingFallback = false
+        runCatching { dynamics?.enabled = false; dynamics?.release() }
         dynamics = null
-        runCatching {
-            virtualizer?.enabled = false
-            virtualizer?.release()
-        }
+        runCatching { equalizer?.enabled = false; equalizer?.release() }
+        equalizer = null
+        runCatching { loudness?.enabled = false; loudness?.release() }
+        loudness = null
+        runCatching { bassBoost?.enabled = false; bassBoost?.release() }
+        bassBoost = null
+        runCatching { virtualizer?.enabled = false; virtualizer?.release() }
         virtualizer = null
         attachedSessionId = -1
     }
