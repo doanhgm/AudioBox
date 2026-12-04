@@ -21,10 +21,12 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
+import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -99,6 +101,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnWifiToggle: TextView
     private lateinit var wifiUrlText: TextView
     private lateinit var wifiActionRow: LinearLayout
+
+    // Tab 4: FM radio
+    private lateinit var fmFrequency: EditText
+    private lateinit var fmStatus: TextView
+    private lateinit var btnFmTune: TextView
+    private lateinit var btnFmStop: TextView
+    private var fmFrequencyLoaded = false
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -249,7 +258,8 @@ class MainActivity : AppCompatActivity() {
         val tab1 = buildLibraryTab()
         val tab2 = buildDspTab()
         val tab3 = buildWifiTab()
-        tabContainers = listOf(tab0, tab1, tab2, tab3)
+        val tab4 = buildRadioTab()
+        tabContainers = listOf(tab0, tab1, tab2, tab3, tab4)
         tabContainers.forEach { contentHost.addView(it) }
         root.addView(contentHost)
 
@@ -259,7 +269,7 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#111622"))
             setPadding(dp(8), dp(8), dp(8), dp(10))
         }
-        val labels = listOf("▶ Phát", "📁 Nhạc", "🎛 DSP", "📡 Wi-Fi")
+        val labels = listOf("▶ Phát", "📁 Nhạc", "🎛 DSP", "📡 Wi-Fi", "FM")
         labels.forEachIndexed { idx, label ->
             val btn = TextView(this).apply {
                 text = label
@@ -762,6 +772,91 @@ class MainActivity : AppCompatActivity() {
         return scroll
     }
 
+    private fun buildRadioTab(): View {
+        val scroll = ScrollView(this)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(20))
+            isFocusableInTouchMode = true
+            descendantFocusability = LinearLayout.FOCUS_BEFORE_DESCENDANTS
+        }
+        val card = makeCard()
+        card.addView(sectionHeader("RADIO FM"))
+        card.addView(TextView(this).apply {
+            text = "Bắt sóng FM trực tiếp trên HTC One M8. Cắm tai nghe dây vào jack 3,5 mm để làm ăng-ten."
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(0, 0, 0, dp(10))
+        })
+        val label = sliderLabel("Tần số (MHz)")
+        fmFrequency = EditText(this).apply {
+            id = View.generateViewId()
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setSingleLine(true)
+            hint = "99.9"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = rounded("#0B0E14", "#263348", 10)
+        }
+        label.labelFor = fmFrequency.id
+        card.addView(label)
+        card.addView(fmFrequency)
+        fmStatus = TextView(this).apply {
+            text = "Đang tắt"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(0, dp(12), 0, dp(12))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        card.addView(fmStatus)
+
+        btnFmTune = makeChip("Bật FM") { tuneRadio() }
+        btnFmStop = makeChip("Tắt FM") { service?.stopFm() }
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(btnFmTune)
+            addView(btnFmStop)
+        }
+        card.addView(actions)
+        content.addView(card)
+        scroll.addView(content)
+        return scroll
+    }
+
+    private fun tuneRadio() {
+        val svc = service ?: return
+        val input = fmFrequency.text.toString().trim().replace(',', '.')
+        val khz = if (input.matches(Regex("[0-9]{2,3}(\\.[0-9])?"))) {
+            input.toBigDecimal().movePointRight(3).toInt()
+        } else {
+            0
+        }
+        if (khz !in FmRadio.band) {
+            fmFrequency.error = "Nhập tần số từ 87,5 đến 108,0 MHz."
+            return
+        }
+        fmFrequency.error = null
+        svc.tuneFm(khz)
+    }
+
+    private fun updateRadioUi(svc: AudioPlaybackService) {
+        if (!fmFrequencyLoaded) {
+            fmFrequency.setText(FmRadio.format(svc.getLastFmFrequency()))
+            fmFrequencyLoaded = true
+        }
+        val current = svc.getFmState()
+        fmStatus.text = current.message
+        fmStatus.setTextColor(Color.parseColor(if (current.frequency != null) "#4ADE80" else "#CBD5E1"))
+        btnFmTune.text = if (current.frequency != null) "Đổi tần số" else "Bật FM"
+        btnFmTune.isEnabled = !current.busy
+        btnFmTune.alpha = if (btnFmTune.isEnabled) 1f else 0.5f
+        btnFmStop.isEnabled = current.frequency != null || current.busy
+        btnFmStop.alpha = if (btnFmStop.isEnabled) 1f else 0.5f
+    }
+
     private fun switchTab(idx: Int) {
         activeTab = idx
         tabContainers.forEachIndexed { i, v -> v.visibility = if (i == idx) View.VISIBLE else View.GONE }
@@ -794,6 +889,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshAllUi() {
         val svc = service ?: return
+        updateRadioUi(svc)
         val track = svc.getCurrentTrack()
         val playing = svc.isPlaying()
 

@@ -57,6 +57,7 @@ class AudioPlaybackService : Service() {
     private lateinit var audioManager: AudioManager
     private lateinit var mediaSession: MediaSessionCompat
     private lateinit var dsp: AudioBoxDsp
+    private lateinit var fmRadio: FmRadio
     private var focusRequest: AudioFocusRequest? = null
     private var mediaPlayer: MediaPlayer? = null
     private var webServer: AudioWebServer? = null
@@ -66,6 +67,7 @@ class AudioPlaybackService : Service() {
     private var selectedFolder: String = "Tất cả"
     private var currentIndex: Int = -1
     private var isPrepared: Boolean = false
+    private var musicStartRequest = 0
     private var playbackSpeed: Float = 1.0f
     private var sleepEndTimeMs: Long = 0L
 
@@ -91,6 +93,7 @@ class AudioPlaybackService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
                 pausePlayback()
+                fmRadio.stop()
             }
         }
     }
@@ -118,6 +121,7 @@ class AudioPlaybackService : Service() {
         super.onCreate()
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         dsp = AudioBoxDsp(this)
+        fmRadio = FmRadio(this, ::emitUiSync)
         selectedFolder = AudioPrefs.getLastFolder(this)
         createChannel()
         initMediaSession()
@@ -181,9 +185,11 @@ class AudioPlaybackService : Service() {
             ACTION_PREV -> playPrev()
             ACTION_STOP -> {
                 pausePlayback()
-                stopWebServer()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                fmRadio.stop {
+                    stopWebServer()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         }
         return START_STICKY
@@ -338,6 +344,13 @@ class AudioPlaybackService : Service() {
     }
 
     private fun requestFocusAndStart(mp: MediaPlayer) {
+        val request = ++musicStartRequest
+        fmRadio.stop {
+            if (request == musicStartRequest) startMusic(mp)
+        }
+    }
+
+    private fun startMusic(mp: MediaPlayer) {
         focusRequest?.let { audioManager.requestAudioFocus(it) }
         runCatching {
             mp.start()
@@ -374,16 +387,34 @@ class AudioPlaybackService : Service() {
     }
 
     fun pausePlayback() {
-        mainHandler.post {
-            val mp = mediaPlayer ?: return@post
-            if (isPrepared && runCatching { mp.isPlaying }.getOrDefault(false)) {
-                AudioPrefs.setLastPos(this, runCatching { mp.currentPosition }.getOrDefault(0))
-                runCatching { mp.pause() }
-            }
-            dsp.applyFromPrefs(false)
-            updateMediaSessionAndNotification()
-            emitUiSync()
+        mainHandler.post { pauseMusic() }
+    }
+
+    private fun pauseMusic() {
+        musicStartRequest++
+        val mp = mediaPlayer ?: return
+        if (isPrepared && runCatching { mp.isPlaying }.getOrDefault(false)) {
+            AudioPrefs.setLastPos(this, runCatching { mp.currentPosition }.getOrDefault(0))
+            runCatching { mp.pause() }
         }
+        dsp.applyFromPrefs(false)
+        updateMediaSessionAndNotification()
+        emitUiSync()
+    }
+
+    internal fun getFmState(): FmRadio.State = fmRadio.state
+
+    internal fun getLastFmFrequency(): Int = fmRadio.lastFrequency
+
+    internal fun tuneFm(khz: Int) {
+        fmRadio.tune(khz) {
+            pauseMusic()
+            focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        }
+    }
+
+    internal fun stopFm() {
+        fmRadio.stop()
     }
 
     fun playNext() {
@@ -607,6 +638,7 @@ class AudioPlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        fmRadio.release()
         mainHandler.removeCallbacksAndMessages(null)
         stopWebServer()
         runCatching { audioManager.unregisterAudioDeviceCallback(deviceCallback) }
