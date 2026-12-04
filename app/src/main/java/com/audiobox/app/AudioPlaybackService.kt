@@ -407,10 +407,26 @@ class AudioPlaybackService : Service() {
     internal fun getLastFmFrequency(): Int = fmRadio.lastFrequency
 
     internal fun tuneFm(khz: Int) {
-        fmRadio.tune(khz) {
-            pauseMusic()
-            focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-        }
+        fmRadio.tune(khz, ::prepareFm)
+    }
+
+    internal fun scanFm() {
+        fmRadio.scan(::prepareFm)
+    }
+
+    internal fun getFmFavorites(): List<FmRadio.Favorite> = fmRadio.favorites
+
+    internal fun saveFmFavorite(khz: Int, name: String) {
+        fmRadio.saveFavorite(khz, name)
+    }
+
+    internal fun removeFmFavorite(khz: Int) {
+        fmRadio.removeFavorite(khz)
+    }
+
+    private fun prepareFm() {
+        pauseMusic()
+        focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
     }
 
     internal fun stopFm() {

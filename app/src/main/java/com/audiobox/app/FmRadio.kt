@@ -8,6 +8,7 @@ import android.content.pm.ApplicationInfo
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import com.caf.fmradio.IFMRadioService
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -16,17 +17,31 @@ internal class FmRadio(context: Context, private val onChange: () -> Unit) {
     data class State(
         val busy: Boolean = false,
         val frequency: Int? = null,
+        val stations: List<Int> = emptyList(),
         val message: String = "Đang tắt",
     )
+
+    data class Favorite(val frequency: Int, val name: String)
 
     companion object {
         private const val FM_PACKAGE = "com.caf.fmradio"
         private const val FM_SERVICE = "$FM_PACKAGE.FMRadioService"
         private const val FM_DESCRIPTOR = "$FM_PACKAGE.IFMRadioService"
         private const val BIND_TIMEOUT_MS = 5000L
+        private const val SCAN_TIMEOUT_MS = 45_000L
+        private const val SCAN_POLL_MS = 400L
+        private const val MAX_SCAN_STATIONS = 12
+        private const val FAVORITE_KEY = "favorite_"
         val band = 87_500..108_000
 
-        fun format(khz: Int): String = String.format(Locale.US, "%.1f", khz / 1000.0)
+        fun format(khz: Int): String {
+            val pattern = when {
+                khz % 100 == 0 -> "%.1f"
+                khz % 10 == 0 -> "%.2f"
+                else -> "%.3f"
+            }
+            return String.format(Locale.US, pattern, khz / 1000.0)
+        }
     }
 
     private val app = context.applicationContext
@@ -41,6 +56,7 @@ internal class FmRadio(context: Context, private val onChange: () -> Unit) {
 
     // Accessed on the executor so a stop always follows any running tune.
     private var activeTuner: IFMRadioService? = null
+    private var scanningTuner: IFMRadioService? = null
 
     var state = State()
         private set
@@ -48,13 +64,41 @@ internal class FmRadio(context: Context, private val onChange: () -> Unit) {
     val lastFrequency: Int
         get() = preferences.getInt("frequency_khz", 99_900).coerceIn(band)
 
+    val favorites: List<Favorite>
+        get() = preferences.all.mapNotNull { (key, value) ->
+            if (!key.startsWith(FAVORITE_KEY) || value !is String) return@mapNotNull null
+            val khz = key.removePrefix(FAVORITE_KEY).toIntOrNull() ?: return@mapNotNull null
+            if (khz in band) Favorite(khz, value) else null
+        }.sortedBy { it.frequency }
+
+    fun saveFavorite(khz: Int, name: String) {
+        if (khz !in band) return
+        preferences.edit().putString(FAVORITE_KEY + khz, name.trim().take(48)).apply()
+        onChange()
+    }
+
+    fun removeFavorite(khz: Int) {
+        preferences.edit().remove(FAVORITE_KEY + khz).apply()
+        onChange()
+    }
+
     fun tune(khz: Int, beforePlayback: () -> Unit) {
-        if (closed || state.busy || khz !in band) return
+        if (khz !in band) return
+        withTuner(beforePlayback) { tuner, operation -> startTuning(tuner, khz, operation) }
+    }
+
+    fun scan(beforePlayback: () -> Unit) {
+        val keepPlaying = state.frequency != null
+        withTuner(beforePlayback) { tuner, operation -> startScan(tuner, operation, keepPlaying) }
+    }
+
+    private fun withTuner(beforePlayback: () -> Unit, action: (IFMRadioService, Int) -> Unit) {
+        if (closed || state.busy) return
         val operation = ++generation
         update(state.copy(busy = true, message = "Đang kết nối bộ thu FM…"))
         val connected = remote
         if (connected != null) {
-            checkAntenna(connected, khz, operation, beforePlayback)
+            checkAntenna(connected, operation, beforePlayback, action)
             return
         }
 
@@ -77,7 +121,7 @@ internal class FmRadio(context: Context, private val onChange: () -> Unit) {
                 }
                 val tuner = IFMRadioService.Stub.asInterface(binder)
                 remote = tuner
-                checkAntenna(tuner, khz, operation, beforePlayback)
+                checkAntenna(tuner, operation, beforePlayback, action)
             }
 
             override fun onServiceDisconnected(name: ComponentName) = disconnected()
@@ -85,7 +129,7 @@ internal class FmRadio(context: Context, private val onChange: () -> Unit) {
             override fun onNullBinding(name: ComponentName) = disconnected()
 
             private fun disconnected() {
-                if (connection === this) unavailable("Đã mất kết nối với bộ thu FM.")
+                if (!closed && connection === this) unavailable("Đã mất kết nối với bộ thu FM.")
             }
         }
         connection = serviceConnection
@@ -107,9 +151,9 @@ internal class FmRadio(context: Context, private val onChange: () -> Unit) {
 
     private fun checkAntenna(
         tuner: IFMRadioService,
-        khz: Int,
         operation: Int,
         beforePlayback: () -> Unit,
+        action: (IFMRadioService, Int) -> Unit,
     ) {
         executor.execute {
             val available = runCatching { tuner.isAntennaAvailable() }
@@ -119,7 +163,7 @@ internal class FmRadio(context: Context, private val onChange: () -> Unit) {
                     available.isFailure -> unavailable("Không đọc được trạng thái bộ thu FM.")
                     available.getOrDefault(false) -> {
                         beforePlayback()
-                        startTuning(tuner, khz, operation)
+                        action(tuner, operation)
                     }
                     else -> update(state.copy(busy = false, message = "Cắm tai nghe dây làm ăng-ten rồi thử lại."))
                 }
@@ -130,23 +174,84 @@ internal class FmRadio(context: Context, private val onChange: () -> Unit) {
     private fun startTuning(tuner: IFMRadioService, khz: Int, operation: Int) {
         executor.execute {
             val tuned = runCatching {
-                if (!tuner.isFmOn()) {
-                    if (!tuner.fmOn()) return@runCatching false
-                    activeTuner = tuner
-                }
-                tuner.tune(khz).also { if (it) activeTuner = tuner }
+                powerOn(tuner) && tuner.tune(khz).also { if (it) activeTuner = tuner }
             }.getOrDefault(false)
             if (!tuned) stopTuner()
             main.post {
                 if (closed || operation != generation) return@post
                 if (tuned) {
                     preferences.edit().putInt("frequency_khz", khz).apply()
-                    update(State(frequency = khz, message = "FM · ${format(khz)} MHz"))
+                    update(state.copy(busy = false, frequency = khz, message = "FM · ${format(khz)} MHz"))
                 } else {
-                    update(State(message = "Không dò được tần số. Kiểm tra ăng-ten hoặc thử tần số khác."))
+                    update(state.copy(busy = false, frequency = null, message = "Không dò được tần số. Kiểm tra ăng-ten hoặc thử tần số khác."))
                 }
             }
         }
+    }
+
+    // The scan runs in the Qualcomm service. Poll its state so we don't replace
+    // the system FM app's single Binder callback.
+    private fun startScan(tuner: IFMRadioService, operation: Int, keepPlaying: Boolean) {
+        update(state.copy(message = "Đang dò đài FM…"))
+        executor.execute {
+            val started = runCatching {
+                powerOn(tuner) && tuner.searchStrongStationList(MAX_SCAN_STATIONS)
+            }.getOrDefault(false)
+            if (started) {
+                scanningTuner = tuner
+                val deadline = SystemClock.elapsedRealtime() + SCAN_TIMEOUT_MS
+                scheduleScanPoll(tuner, operation, keepPlaying, deadline)
+            } else {
+                finishScan(operation, keepPlaying, null, "Không khởi động được dò đài. Kiểm tra tai nghe dây và thử lại.")
+            }
+        }
+    }
+
+    private fun scheduleScanPoll(tuner: IFMRadioService, operation: Int, keepPlaying: Boolean, deadline: Long) {
+        main.postDelayed({
+            if (closed || operation != generation) return@postDelayed
+            executor.execute {
+                when (runCatching { tuner.isSearchInProgress() }.getOrNull()) {
+                    false -> {
+                        val stations = runCatching {
+                            tuner.getSearchList()?.filter { it in band }?.distinct()?.sorted().orEmpty()
+                        }.getOrNull()
+                        scanningTuner = null
+                        val message = when {
+                            stations == null -> "Không đọc được danh sách đài."
+                            stations.isEmpty() -> "Chưa tìm thấy đài. Kiểm tra ăng-ten và thử lại."
+                            else -> "Tìm thấy ${stations.size} đài. Chạm tên đài để nghe."
+                        }
+                        finishScan(operation, keepPlaying, stations, message)
+                    }
+                    true -> {
+                        if (SystemClock.elapsedRealtime() < deadline) {
+                            scheduleScanPoll(tuner, operation, keepPlaying, deadline)
+                        } else {
+                            finishScan(operation, keepPlaying, null, "Dò đài quá lâu. Thử lại ở nơi có sóng tốt hơn.")
+                        }
+                    }
+                    null -> finishScan(operation, keepPlaying, null, "Mất kết nối khi dò đài.")
+                }
+            }
+        }, SCAN_POLL_MS)
+    }
+
+    private fun finishScan(operation: Int, keepPlaying: Boolean, stations: List<Int>?, message: String) {
+        cancelScan()
+        if (!keepPlaying) stopTuner()
+        main.post {
+            if (closed || operation != generation) return@post
+            if (!keepPlaying) detach()
+            update(state.copy(busy = false, stations = stations ?: state.stations, message = message))
+        }
+    }
+
+    private fun powerOn(tuner: IFMRadioService): Boolean {
+        if (tuner.isFmOn()) return true
+        if (!tuner.fmOn()) return false
+        activeTuner = tuner
+        return true
     }
 
     fun stop(afterStop: () -> Unit = {}) {
@@ -158,7 +263,7 @@ internal class FmRadio(context: Context, private val onChange: () -> Unit) {
         val operation = ++generation
         if (remote == null || (!state.busy && state.frequency == null)) {
             detach()
-            update(State())
+            update(state.copy(busy = false, frequency = null, message = "Đang tắt"))
             afterStop()
             return
         }
@@ -168,7 +273,7 @@ internal class FmRadio(context: Context, private val onChange: () -> Unit) {
             main.post {
                 if (closed || operation != generation) return@post
                 detach()
-                update(State())
+                update(state.copy(busy = false, frequency = null, message = "Đang tắt"))
                 afterStop()
             }
         }
@@ -184,7 +289,14 @@ internal class FmRadio(context: Context, private val onChange: () -> Unit) {
         executor.shutdown()
     }
 
+    private fun cancelScan() {
+        val tuner = scanningTuner ?: return
+        scanningTuner = null
+        runCatching { tuner.cancelSearch() }
+    }
+
     private fun stopTuner() {
+        cancelScan()
         val tuner = activeTuner ?: return
         activeTuner = null
         runCatching { tuner.fmOff() }
@@ -193,7 +305,8 @@ internal class FmRadio(context: Context, private val onChange: () -> Unit) {
     private fun unavailable(message: String) {
         generation++
         detach()
-        update(State(message = message))
+        executor.execute { stopTuner() }
+        update(state.copy(busy = false, frequency = null, message = message))
     }
 
     private fun detach() {

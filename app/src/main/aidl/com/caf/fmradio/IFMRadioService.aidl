@@ -7,5 +7,9 @@ interface IFMRadioService {
     boolean fmOff() = 1;
     boolean isFmOn() = 3;
     boolean tune(int frequency) = 15;
+    boolean searchStrongStationList(int maxStations) = 20;
+    int[] getSearchList() = 21;
+    boolean cancelSearch() = 22;
     boolean isAntennaAvailable() = 31;
+    boolean isSearchInProgress() = 71;
 }

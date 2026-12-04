@@ -35,6 +35,7 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -107,7 +108,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fmStatus: TextView
     private lateinit var btnFmTune: TextView
     private lateinit var btnFmStop: TextView
+    private lateinit var btnFmScan: TextView
+    private lateinit var fmFavoritesList: LinearLayout
+    private lateinit var fmFoundList: LinearLayout
     private var fmFrequencyLoaded = false
+    private var lastFmRows: Triple<List<FmRadio.Favorite>, List<Int>, Boolean>? = null
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -815,31 +820,128 @@ class MainActivity : AppCompatActivity() {
 
         btnFmTune = makeChip("Bật FM") { tuneRadio() }
         btnFmStop = makeChip("Tắt FM") { service?.stopFm() }
+        btnFmScan = makeChip("Dò đài") { service?.scanFm() }
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(btnFmTune)
             addView(btnFmStop)
+            addView(btnFmScan)
         }
         card.addView(actions)
         content.addView(card)
+
+        val favoriteCard = makeCard()
+        favoriteCard.addView(sectionHeader("ĐÀI YÊU THÍCH"))
+        val saveRow = LinearLayout(this).apply {
+            addView(makeChip("Lưu tần số đang nhập") {
+                readRadioFrequency()?.let { khz ->
+                    val existing = service?.getFmFavorites()?.firstOrNull { it.frequency == khz }
+                    editFmFavorite(khz, existing)
+                }
+            })
+        }
+        favoriteCard.addView(saveRow)
+        fmFavoritesList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        favoriteCard.addView(fmFavoritesList)
+        content.addView(favoriteCard)
+
+        val foundCard = makeCard()
+        foundCard.addView(sectionHeader("ĐÀI TÌM THẤY"))
+        fmFoundList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        foundCard.addView(fmFoundList)
+        content.addView(foundCard)
         scroll.addView(content)
         return scroll
     }
 
     private fun tuneRadio() {
-        val svc = service ?: return
+        readRadioFrequency()?.let { service?.tuneFm(it) }
+    }
+
+    private fun readRadioFrequency(): Int? {
         val input = fmFrequency.text.toString().trim().replace(',', '.')
-        val khz = if (input.matches(Regex("[0-9]{2,3}(\\.[0-9])?"))) {
+        val khz = if (input.matches(Regex("[0-9]{2,3}(\\.[0-9]{1,3})?"))) {
             input.toBigDecimal().movePointRight(3).toInt()
         } else {
             0
         }
         if (khz !in FmRadio.band) {
             fmFrequency.error = "Nhập tần số từ 87,5 đến 108,0 MHz."
-            return
+            return null
         }
         fmFrequency.error = null
-        svc.tuneFm(khz)
+        return khz
+    }
+
+    private fun playFmStation(khz: Int) {
+        fmFrequency.setText(FmRadio.format(khz))
+        fmFrequency.error = null
+        service?.tuneFm(khz)
+    }
+
+    private fun editFmFavorite(khz: Int, existing: FmRadio.Favorite?) {
+        val frequencyLabel = "${FmRadio.format(khz)} MHz"
+        val input = EditText(this).apply {
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            hint = "Tên đài"
+            setText(existing?.name.orEmpty())
+        }
+        val panel = FrameLayout(this).apply {
+            setPadding(dp(24), dp(12), dp(24), 0)
+            addView(input, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
+            ))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(frequencyLabel)
+            .setView(panel)
+            .setPositiveButton("Lưu") { _, _ -> service?.saveFmFavorite(khz, input.text.toString()) }
+            .setNegativeButton("Hủy", null)
+        if (existing != null) {
+            dialog.setNeutralButton("Xóa đài") { _, _ -> service?.removeFmFavorite(khz) }
+        }
+        dialog.show()
+    }
+
+    private fun addFmRow(container: LinearLayout, label: String, khz: Int, favorite: FmRadio.Favorite?, busy: Boolean) {
+        val row = LinearLayout(this).apply {
+            setPadding(0, dp(5), 0, 0)
+        }
+        val play = makeChip(label) { playFmStation(khz) }.apply {
+            isEnabled = !busy
+            alpha = if (busy) 0.5f else 1f
+        }
+        row.addView(play)
+        val action = makeChip(if (favorite != null) "Sửa" else "Lưu") {
+            editFmFavorite(khz, favorite)
+        }.apply {
+            contentDescription = if (favorite != null) "Sửa đài $label" else "Lưu đài $label"
+            layoutParams = LinearLayout.LayoutParams(dp(80), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(dp(3), 0, dp(3), 0)
+            }
+        }
+        row.addView(action)
+        container.addView(row)
+    }
+
+    private fun refreshFmLists(favorites: List<FmRadio.Favorite>, stations: List<Int>, busy: Boolean) {
+        val key = Triple(favorites, stations, busy)
+        if (lastFmRows == key) return
+        lastFmRows = key
+        fmFavoritesList.removeAllViews()
+        fmFoundList.removeAllViews()
+        if (favorites.isEmpty()) fmFavoritesList.addView(sliderLabel("Chưa có đài đã lưu."))
+        if (stations.isEmpty()) fmFoundList.addView(sliderLabel("Bấm Dò đài để tìm tối đa 12 đài có tín hiệu mạnh."))
+        favorites.forEach { favorite ->
+            val frequency = "${FmRadio.format(favorite.frequency)} MHz"
+            val label = if (favorite.name.isEmpty()) frequency else "${favorite.name} · $frequency"
+            addFmRow(fmFavoritesList, label, favorite.frequency, favorite, busy)
+        }
+        val favoritesByFrequency = favorites.associateBy { it.frequency }
+        stations.forEach { khz ->
+            addFmRow(fmFoundList, "${FmRadio.format(khz)} MHz", khz, favoritesByFrequency[khz], busy)
+        }
     }
 
     private fun updateRadioUi(svc: AudioPlaybackService) {
@@ -855,6 +957,9 @@ class MainActivity : AppCompatActivity() {
         btnFmTune.alpha = if (btnFmTune.isEnabled) 1f else 0.5f
         btnFmStop.isEnabled = current.frequency != null || current.busy
         btnFmStop.alpha = if (btnFmStop.isEnabled) 1f else 0.5f
+        btnFmScan.isEnabled = !current.busy
+        btnFmScan.alpha = if (btnFmScan.isEnabled) 1f else 0.5f
+        refreshFmLists(svc.getFmFavorites(), current.stations, current.busy)
     }
 
     private fun switchTab(idx: Int) {
