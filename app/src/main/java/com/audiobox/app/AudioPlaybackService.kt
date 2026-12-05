@@ -114,10 +114,13 @@ class AudioPlaybackService : Service() {
     }
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        when (change) {
-            AudioManager.AUDIOFOCUS_LOSS,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> if (hasAudioFocus) pauseMusic()
+        if (hasAudioFocus) {
+            when (change) {
+                AudioManager.AUDIOFOCUS_LOSS,
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> pauseMusic()
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> runCatching { mediaPlayer?.setVolume(0.25f, 0.25f) }
+                AudioManager.AUDIOFOCUS_GAIN -> runCatching { mediaPlayer?.setVolume(1.0f, 1.0f) }
+            }
         }
     }
 
@@ -159,7 +162,6 @@ class AudioPlaybackService : Service() {
     private fun initPlayer() {
         focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(musicAttributes)
-            .setWillPauseWhenDucked(true)
             .setOnAudioFocusChangeListener(focusListener, mainHandler)
             .build()
 
@@ -361,6 +363,7 @@ class AudioPlaybackService : Service() {
             }
             hasAudioFocus = true
         }
+        runCatching { mp.setVolume(1.0f, 1.0f) }
         if (runCatching { mp.start() }.isFailure) {
             isPrepared = false
             pauseMusic()
