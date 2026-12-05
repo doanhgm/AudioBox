@@ -58,7 +58,12 @@ class AudioPlaybackService : Service() {
     private lateinit var mediaSession: MediaSessionCompat
     private lateinit var dsp: AudioBoxDsp
     private lateinit var fmRadio: FmRadio
+    private val musicAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
     private var focusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus = false
     private var mediaPlayer: MediaPlayer? = null
     private var webServer: AudioWebServer? = null
 
@@ -111,9 +116,8 @@ class AudioPlaybackService : Service() {
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> pausePlayback()
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> runCatching { mediaPlayer?.setVolume(0.25f, 0.25f) }
-            AudioManager.AUDIOFOCUS_GAIN -> runCatching { mediaPlayer?.setVolume(1.0f, 1.0f) }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> if (hasAudioFocus) pauseMusic()
         }
     }
 
@@ -153,29 +157,23 @@ class AudioPlaybackService : Service() {
     }
 
     private fun initPlayer() {
-        val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-            .build()
-
         focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(attrs)
-            .setOnAudioFocusChangeListener(focusListener)
+            .setAudioAttributes(musicAttributes)
+            .setWillPauseWhenDucked(true)
+            .setOnAudioFocusChangeListener(focusListener, mainHandler)
             .build()
 
         val mp = MediaPlayer().apply {
             setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-            setAudioAttributes(attrs)
             setOnCompletionListener { onTrackCompleted() }
             setOnErrorListener { _, _, _ ->
                 isPrepared = false
-                emitUiSync()
+                pauseMusic()
                 true
             }
         }
         mediaPlayer = mp
-        dsp.attach(mp.audioSessionId)
-        dsp.applyFromPrefs(false)
+        applyPlaybackDsp()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -301,6 +299,8 @@ class AudioPlaybackService : Service() {
 
     private fun startTrack(track: AudioTrack, startMs: Int, autoPlay: Boolean) {
         val mp = mediaPlayer ?: return
+        musicStartRequest++
+        dsp.release()
         isPrepared = false
         currentDetail = null
         AudioPrefs.setLastPath(this, track.path)
@@ -308,9 +308,9 @@ class AudioPlaybackService : Service() {
         val ok = runCatching {
             mp.reset()
             mp.setDataSource(track.path)
+            mp.setAudioAttributes(musicAttributes)
             mp.prepare()
             isPrepared = true
-            dsp.attach(mp.audioSessionId)
             if (startMs > 0 && startMs < mp.duration) {
                 mp.seekTo(startMs)
             }
@@ -318,16 +318,16 @@ class AudioPlaybackService : Service() {
         }.getOrDefault(false)
 
         if (!ok) {
+            isPrepared = false
+            pauseMusic()
             Toast.makeText(this, "Không phát được: ${track.title}", Toast.LENGTH_SHORT).show()
-            emitUiSync()
             return
         }
 
         if (autoPlay) {
             requestFocusAndStart(mp)
         } else {
-            dsp.applyFromPrefs(false)
-            updateMediaSessionAndNotification()
+            pauseMusic()
         }
 
         bgExecutor.execute {
@@ -351,14 +351,26 @@ class AudioPlaybackService : Service() {
     }
 
     private fun startMusic(mp: MediaPlayer) {
-        focusRequest?.let { audioManager.requestAudioFocus(it) }
-        runCatching {
-            mp.start()
-            if (playbackSpeed != 1.0f) {
-                mp.playbackParams = mp.playbackParams.setSpeed(playbackSpeed)
+        if (mp !== mediaPlayer || !isPrepared || isPlaying()) return
+        if (!hasAudioFocus) {
+            val granted = focusRequest?.let { audioManager.requestAudioFocus(it) } == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            if (!granted) {
+                Toast.makeText(this, "Âm thanh đang được ứng dụng khác sử dụng.", Toast.LENGTH_SHORT).show()
+                emitUiSync()
+                return
             }
+            hasAudioFocus = true
         }
-        dsp.applyFromPrefs(true)
+        if (runCatching { mp.start() }.isFailure) {
+            isPrepared = false
+            pauseMusic()
+            Toast.makeText(this, "Không thể bắt đầu phát nhạc.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (playbackSpeed != 1.0f) {
+            runCatching { mp.playbackParams = mp.playbackParams.setSpeed(playbackSpeed) }
+        }
+        applyPlaybackDsp()
         startForegroundSafe(buildNotification())
         updateMediaSessionAndNotification()
         emitUiSync()
@@ -392,14 +404,24 @@ class AudioPlaybackService : Service() {
 
     private fun pauseMusic() {
         musicStartRequest++
-        val mp = mediaPlayer ?: return
-        if (isPrepared && runCatching { mp.isPlaying }.getOrDefault(false)) {
+        val mp = mediaPlayer
+        if (mp != null && isPrepared && runCatching { mp.isPlaying }.getOrDefault(false)) {
             AudioPrefs.setLastPos(this, runCatching { mp.currentPosition }.getOrDefault(0))
-            runCatching { mp.pause() }
+            if (runCatching { mp.pause() }.isFailure) {
+                isPrepared = false
+                runCatching { mp.reset() }
+            }
         }
-        dsp.applyFromPrefs(false)
+        dsp.applyFromPrefs(null)
+        releaseAudioFocus()
         updateMediaSessionAndNotification()
         emitUiSync()
+    }
+
+    private fun releaseAudioFocus() {
+        if (!hasAudioFocus) return
+        hasAudioFocus = false
+        focusRequest?.let { runCatching { audioManager.abandonAudioFocusRequest(it) } }
     }
 
     internal fun getFmState(): FmRadio.State = fmRadio.state
@@ -426,7 +448,6 @@ class AudioPlaybackService : Service() {
 
     private fun prepareFm() {
         pauseMusic()
-        focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
     }
 
     internal fun stopFm() {
@@ -460,7 +481,10 @@ class AudioPlaybackService : Service() {
     }
 
     private fun onTrackCompleted() {
-        if (queue.isEmpty()) return
+        if (queue.isEmpty()) {
+            pauseMusic()
+            return
+        }
         when (AudioPrefs.getRepeatMode(this)) {
             AudioPrefs.REPEAT_ONE -> playAtIndex(currentIndex)
             AudioPrefs.REPEAT_OFF -> {
@@ -513,9 +537,14 @@ class AudioPlaybackService : Service() {
 
     fun refreshDsp() {
         mainHandler.post {
-            dsp.applyFromPrefs(isPlaying())
+            applyPlaybackDsp()
             emitUiSync()
         }
+    }
+
+    private fun applyPlaybackDsp() {
+        val sessionId = if (hasAudioFocus && isPrepared && isPlaying()) mediaPlayer?.audioSessionId else null
+        dsp.applyFromPrefs(sessionId)
     }
 
     fun isWebServerRunning(): Boolean = webServer?.isRunning() == true
@@ -659,8 +688,8 @@ class AudioPlaybackService : Service() {
         stopWebServer()
         runCatching { audioManager.unregisterAudioDeviceCallback(deviceCallback) }
         runCatching { unregisterReceiver(noisyReceiver) }
-        focusRequest?.let { runCatching { audioManager.abandonAudioFocusRequest(it) } }
         dsp.release()
+        releaseAudioFocus()
         runCatching {
             if (isPrepared) AudioPrefs.setLastPos(this, mediaPlayer?.currentPosition ?: 0)
             mediaPlayer?.release()

@@ -25,7 +25,9 @@ import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -798,6 +800,14 @@ class MainActivity : AppCompatActivity() {
             id = View.generateViewId()
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
             setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_GO
+            setOnEditorActionListener { _, action, event ->
+                val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_UP
+                if ((action == EditorInfo.IME_ACTION_GO || enter) && btnFmTune.isEnabled) {
+                    tuneRadio()
+                    true
+                } else false
+            }
             hint = "99.9"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#94A3B8"))

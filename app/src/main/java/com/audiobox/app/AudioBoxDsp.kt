@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
@@ -94,9 +95,7 @@ class AudioBoxDsp(private val context: Context) {
         return IntArray(10) { i -> (arr[i] * 10f).toInt() }
     }
 
-    @Synchronized
-    fun attach(sessionId: Int) {
-        if (sessionId <= 0) return
+    private fun attach(sessionId: Int) {
         if (attachedSessionId == sessionId && effectsReady) return
         releaseEffectsOnly()
         attachedSessionId = sessionId
@@ -138,25 +137,20 @@ class AudioBoxDsp(private val context: Context) {
     }
 
     @Synchronized
-    fun applyFromPrefs(isPlaying: Boolean) {
+    fun applyFromPrefs(sessionId: Int?) {
         isHeadphoneActive = resolveHeadphone()
         val enabled = AudioPrefs.isDspEnabled(context)
 
-        // Báo cho BoomBox tạm nghỉ khi AudioBox đang chạy DSP riêng
-        notifyBoomBox(enabled && isPlaying && effectsReady)
-
-        if (!enabled) {
-            setAllEnabled(false)
-            statusText = "DSP nội bộ đang tắt"
+        if (!enabled || sessionId == null || sessionId <= 0) {
+            release()
+            statusText = if (enabled) "Sẵn sàng gắn DSP khi phát nhạc" else "DSP nội bộ đang tắt"
             return
         }
 
+        attach(sessionId)
         if (!effectsReady) {
-            statusText = if (attachedSessionId > 0) {
-                "ROM không hỗ trợ gắn DSP cho phiên phát này"
-            } else {
-                "Sẵn sàng gắn DSP khi phát nhạc"
-            }
+            release()
+            statusText = "ROM không hỗ trợ gắn DSP cho phiên phát này"
             return
         }
 
@@ -176,12 +170,15 @@ class AudioBoxDsp(private val context: Context) {
             applyLegacyEffects(preset, preGainDb, gains)
         }
 
-        if (ok) {
-            applyVirtualizer(widening)
-            val outName = if (isHeadphoneActive) "Tai nghe" else "Loa ngoài"
-            val tag = if (usingFallback) "EQ+Boost" else "DSP Pro"
-            statusText = "DSP BẬT ($tag) • $outName • ${AudioPrefs.PRESET_NAMES[preset]}"
+        if (!ok) {
+            release()
+            return
         }
+        applyVirtualizer(widening)
+        notifyBoomBox(true)
+        val outName = if (isHeadphoneActive) "Tai nghe" else "Loa ngoài"
+        val tag = if (usingFallback) "EQ+Boost" else "DSP Pro"
+        statusText = "DSP BẬT ($tag) • $outName • ${AudioPrefs.PRESET_NAMES[preset]}"
     }
 
     private fun applyDynamics(dp: DynamicsProcessing, preGainDb: Float, gains: FloatArray): Boolean {
@@ -210,7 +207,7 @@ class AudioBoxDsp(private val context: Context) {
                 true, true, 0, 1.0f, 60.0f, 10.0f, -1.0f, 0.0f
             )
             dp.setLimiterAllChannelsTo(limiter)
-            dp.enabled = true
+            check(dp.setEnabled(true) == AudioEffect.SUCCESS) { "Không giành được quyền điều khiển DSP" }
             true
         }.getOrElse { e ->
             statusText = "Lỗi áp dụng DSP: ${e.message ?: e.javaClass.simpleName}"
@@ -234,7 +231,7 @@ class AudioBoxDsp(private val context: Context) {
                     val targetMb = (targetDb * 100f).toInt().coerceIn(minMb, maxMb)
                     eq.setBandLevel(bandIdx, targetMb.toShort())
                 }
-                eq.enabled = true
+                check(eq.setEnabled(true) == AudioEffect.SUCCESS)
                 anyApplied = true
             }
         }
@@ -243,8 +240,8 @@ class AudioBoxDsp(private val context: Context) {
             runCatching {
                 val gainMb = (preGainDb * 100f).toInt().coerceIn(0, 1000)
                 ld.setTargetGain(gainMb)
-                ld.enabled = gainMb > 0
-                anyApplied = true
+                check(ld.setEnabled(gainMb > 0) == AudioEffect.SUCCESS)
+                anyApplied = anyApplied || gainMb > 0
             }
         }
 
@@ -259,11 +256,11 @@ class AudioBoxDsp(private val context: Context) {
                 }
                 if (bb.strengthSupported && strength > 0) {
                     bb.setStrength(strength)
-                    bb.enabled = true
+                    check(bb.setEnabled(true) == AudioEffect.SUCCESS)
+                    anyApplied = true
                 } else {
                     bb.enabled = false
                 }
-                anyApplied = true
             }
         }
 
@@ -301,14 +298,6 @@ class AudioBoxDsp(private val context: Context) {
         return 0f
     }
 
-    private fun setAllEnabled(enabled: Boolean) {
-        runCatching { dynamics?.enabled = enabled }
-        runCatching { equalizer?.enabled = enabled }
-        runCatching { loudness?.enabled = enabled }
-        runCatching { bassBoost?.enabled = enabled }
-        runCatching { virtualizer?.enabled = enabled }
-    }
-
     private fun notifyBoomBox(active: Boolean) {
         if (lastBoomBoxYieldSent == active) return
         lastBoomBoxYieldSent = active
@@ -324,23 +313,29 @@ class AudioBoxDsp(private val context: Context) {
     private fun releaseEffectsOnly() {
         effectsReady = false
         usingFallback = false
-        runCatching { dynamics?.enabled = false; dynamics?.release() }
+        releaseEffect(dynamics)
         dynamics = null
-        runCatching { equalizer?.enabled = false; equalizer?.release() }
+        releaseEffect(equalizer)
         equalizer = null
-        runCatching { loudness?.enabled = false; loudness?.release() }
+        releaseEffect(loudness)
         loudness = null
-        runCatching { bassBoost?.enabled = false; bassBoost?.release() }
+        releaseEffect(bassBoost)
         bassBoost = null
-        runCatching { virtualizer?.enabled = false; virtualizer?.release() }
+        releaseEffect(virtualizer)
         virtualizer = null
         attachedSessionId = -1
     }
 
+    private fun releaseEffect(effect: AudioEffect?) {
+        if (effect == null) return
+        runCatching { effect.setEnabled(false) }
+        runCatching { effect.release() }
+    }
+
     @Synchronized
     fun release() {
-        notifyBoomBox(false)
         releaseEffectsOnly()
+        notifyBoomBox(false)
     }
 }
 // END AudioBoxDsp

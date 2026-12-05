@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import com.caf.fmradio.IFMRadioService
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -24,6 +25,7 @@ internal class FmRadio(context: Context, private val onChange: () -> Unit) {
     data class Favorite(val frequency: Int, val name: String)
 
     companion object {
+        private const val TAG = "AudioBoxFM"
         private const val FM_PACKAGE = "com.caf.fmradio"
         private const val FM_SERVICE = "$FM_PACKAGE.FMRadioService"
         private const val FM_DESCRIPTOR = "$FM_PACKAGE.IFMRadioService"
@@ -173,17 +175,28 @@ internal class FmRadio(context: Context, private val onChange: () -> Unit) {
 
     private fun startTuning(tuner: IFMRadioService, khz: Int, operation: Int) {
         executor.execute {
-            val tuned = runCatching {
-                powerOn(tuner) && tuner.tune(khz).also { if (it) activeTuner = tuner }
-            }.getOrDefault(false)
-            if (!tuned) stopTuner()
+            val frequency = "${format(khz)} MHz"
+            val error = runCatching {
+                when {
+                    !powerOn(tuner) -> "LineageOS không bật được bộ thu FM. Thử mở ứng dụng Đài FM của máy."
+                    !tuner.tune(khz) -> "Bộ thu FM từ chối chỉnh tới $frequency."
+                    else -> {
+                        activeTuner = tuner
+                        null
+                    }
+                }
+            }.getOrElse { cause ->
+                Log.w(TAG, "Error requesting FM tune at $khz kHz", cause)
+                "Không gửi được lệnh chỉnh $frequency tới bộ thu FM."
+            }
+            if (error != null) stopTuner()
             main.post {
                 if (closed || operation != generation) return@post
-                if (tuned) {
+                if (error == null) {
                     preferences.edit().putInt("frequency_khz", khz).apply()
-                    update(state.copy(busy = false, frequency = khz, message = "FM · ${format(khz)} MHz"))
+                    update(state.copy(busy = false, frequency = khz, message = "FM · $frequency"))
                 } else {
-                    update(state.copy(busy = false, frequency = null, message = "Không dò được tần số. Kiểm tra ăng-ten hoặc thử tần số khác."))
+                    update(state.copy(busy = false, frequency = null, message = error))
                 }
             }
         }
@@ -194,15 +207,22 @@ internal class FmRadio(context: Context, private val onChange: () -> Unit) {
     private fun startScan(tuner: IFMRadioService, operation: Int, keepPlaying: Boolean) {
         update(state.copy(message = "Đang dò đài FM…"))
         executor.execute {
-            val started = runCatching {
-                powerOn(tuner) && tuner.searchStrongStationList(MAX_SCAN_STATIONS)
-            }.getOrDefault(false)
-            if (started) {
+            val error = runCatching {
+                when {
+                    !powerOn(tuner) -> "LineageOS không bật được bộ thu FM. Thử mở ứng dụng Đài FM của máy."
+                    !tuner.searchStrongStationList(MAX_SCAN_STATIONS) -> "Bộ thu FM từ chối bắt đầu dò đài."
+                    else -> null
+                }
+            }.getOrElse { cause ->
+                Log.w(TAG, "Error starting FM scan", cause)
+                "Không gửi được lệnh dò đài tới bộ thu FM."
+            }
+            if (error == null) {
                 scanningTuner = tuner
                 val deadline = SystemClock.elapsedRealtime() + SCAN_TIMEOUT_MS
                 scheduleScanPoll(tuner, operation, keepPlaying, deadline)
             } else {
-                finishScan(operation, keepPlaying, null, "Không khởi động được dò đài. Kiểm tra tai nghe dây và thử lại.")
+                finishScan(operation, keepPlaying, null, error)
             }
         }
     }

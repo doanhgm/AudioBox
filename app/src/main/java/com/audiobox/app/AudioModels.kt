@@ -56,7 +56,7 @@ object AudioPrefs {
 
     private fun sp(ctx: Context) = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
-    fun isDspEnabled(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_DSP_ON, true)
+    fun isDspEnabled(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_DSP_ON, false)
     fun setDspEnabled(ctx: Context, v: Boolean) = sp(ctx).edit().putBoolean(KEY_DSP_ON, v).apply()
 
     fun getPreset(ctx: Context): Int = sp(ctx).getInt(KEY_PRESET, 0).coerceIn(0, 4)
